@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nova Quill Live Avatar</title>
+<style>
+  body { margin:0; background:#111; color:#eee; font:16px system-ui, sans-serif; text-align:center; }
+  canvas { max-width:100%; max-height:85vh; }
+  button { font-size:18px; padding:12px 24px; margin:12px; border-radius:10px; border:0; }
+</style>
+</head>
+<body>
+<button id="go">Start camera</button>
+<div id="msg"></div>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted style="display:none"></video>
+<script type="module">
+const CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+const $ = id => document.getElementById(id);
+const c = $("c"), g = c.getContext("2d"), v = $("v");
+const tiny = document.createElement("canvas");
+const SKIN="#f5d2b9", LINE="#502d2d", HAIR="#c86928", SCARF="#148c82", BRASS="#cda03c";
+let tracker, smooth = null, last = -1;
+
+function paint(color, outline) {
+  g.fillStyle = color; g.fill();
+  if (outline) { g.strokeStyle = LINE; g.lineWidth = .02; g.stroke(); }
+}
+function oval(x, y, rx, ry, color, outline = true) {
+  g.beginPath(); g.ellipse(x, y, rx, ry, 0, 0, 7); paint(color, outline);
+}
+function line(p, color, width) {
+  g.beginPath(); p.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y));
+  g.strokeStyle = color; g.lineWidth = width; g.lineCap = "round"; g.stroke();
+}
+
+function nova([x, y, size, angle, left, right, mouth, brow]) {
+  g.save(); g.translate(x, y); g.rotate(angle); g.scale(size, size);
+  oval(0, -.15, 1.12, 1.2, HAIR);
+  for (let i = 0; i < 6; i++) oval(.95 + .05*(i%2), .35 + .24*i, .22 - .015*i, .18, HAIR);
+  oval(0, 1.13, .72, .28, SCARF);
+  oval(0, .05, .86, 1.08, SKIN);
+  oval(-.35, -.82, .68, .3, HAIR, false);
+  oval(.45, -.85, .48, .25, HAIR, false);
+  line([[-.95, -.72], [.95, -.72]], LINE, .11);
+  for (const gx of [-.32, .32]) { oval(gx, -.74, .27, .22, BRASS); oval(gx, -.74, .18, .14, "#a0d7e6"); }
+  [[-.35, left], [.35, right]].forEach(([ex, open]) => {
+    if (open > .25) {
+      const h = .15 * open;
+      oval(ex, -.13, .21, h, "#fafafa");
+      oval(ex, -.13, .09, Math.min(h, .11), "#466e96", false);
+      oval(ex, -.13, .04, Math.min(h, .05), LINE, false);
+    } else line([[ex-.2, -.13], [ex, -.09], [ex+.2, -.13]], LINE, .04);
+    const by = -.37 - brow;
+    line([[ex-.2, by+.03], [ex, by-.04], [ex+.2, by+.02]], HAIR, .06);
+  });
+  line([[.02, .05], [.09, .25], [-.02, .28]], LINE, .025);
+  for (const s of [-1, 1]) for (const [fx, fy] of [[.55, .17], [.43, .23], [.35, .14]])
+    oval(s*fx, fy, .025, .025, "#c88c64", false);
+  if (mouth > .08) oval(0, .57, .27, Math.min(.3, mouth*.7), "#6e283c");
+  else line([[-.3, .52], [-.12, .6], [.12, .6], [.3, .5]], "#be5a5a", .05);
+  g.restore();
+}
+
+function measure(marks) {
+  const p = marks.map(m => [(1 - m.x) * c.width, m.y * c.height]);
+  const d = (a, b) => Math.hypot(p[a][0] - p[b][0], p[a][1] - p[b][1]);
+  const eyes = [[33,133,159,145,105], [263,362,386,374,334]].sort((a, b) => p[a[0]][0] - p[b[0]][0]);
+  const angle = Math.atan2(p[eyes[1][0]][1] - p[eyes[0][0]][1], p[eyes[1][0]][0] - p[eyes[0][0]][0]);
+  const h = d(10, 152);
+  const open = eyes.map(e => Math.max(0, Math.min(1.2, (d(e[2], e[3]) / d(e[0], e[1]) - .1) / .18)));
+  const lift = (d(eyes[0][4], eyes[0][2]) + d(eyes[1][4], eyes[1][2])) / 2 / h;
+  return [(p[10][0] + p[152][0]) / 2, (p[10][1] + p[152][1]) / 2, h * .65, angle,
+          ...open, d(13, 14) / d(61, 291), Math.max(-.05, Math.min(.12, (lift - .11) * 2.5))];
+}
+
+function frame() {
+  requestAnimationFrame(frame);
+  if (v.readyState < 2 || v.currentTime === last) return;
+  last = v.currentTime;
+  if (c.width !== v.videoWidth) { c.width = v.videoWidth; c.height = v.videoHeight; }
+  const found = tracker.detectForVideo(v, performance.now()).faceLandmarks[0];
+  g.save(); g.translate(c.width, 0); g.scale(-1, 1);
+  if (found) g.drawImage(v, 0, 0);
+  else { // pixelate so the real face never pops up
+    tiny.width = 16; tiny.height = Math.round(16 * c.height / c.width);
+    tiny.getContext("2d").drawImage(v, 0, 0, tiny.width, tiny.height);
+    g.drawImage(tiny, 0, 0, c.width, c.height);
+  }
+  g.restore();
+  if (!found) { smooth = null; return; }
+  const now = measure(found);
+  smooth = smooth ? now.map((n, i) => smooth[i] * .4 + n * .6) : now;
+  nova(smooth);
+}
+
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  try {
+    $("msg").textContent = "Loading…";
+    v.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+    await v.play();
+    const { FaceLandmarker, FilesetResolver } = await import(CDN + "/vision_bundle.mjs");
+    const files = await FilesetResolver.forVisionTasks(CDN + "/wasm");
+    tracker = await FaceLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL }, runningMode: "VIDEO", numFaces: 1 });
+    $("msg").textContent = ""; $("go").hidden = true;
+    frame();
+  } catch (e) {
+    $("msg").textContent = "Couldn't start: " + e.message;
+    $("go").disabled = false;
+  }
+};
+</script>
+</body>
+</html>
